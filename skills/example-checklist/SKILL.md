@@ -1,6 +1,7 @@
 ---
 name: example-checklist
 description: This skill should be used when reviewing, building or fixing work in the example domain of an application linked to SDLC Agents, or when someone asks which example controls apply, how to check them or how to fix a finding. It lists the controls this plugin owns, with standard references, checks and fixes.
+user-invocable: false
 ---
 
 # Example domain checklist

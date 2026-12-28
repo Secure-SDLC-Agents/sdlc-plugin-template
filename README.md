@@ -75,11 +75,21 @@ An `open` or `review` finding can still block a gate, like any other finding of 
 **Severity.** The first of these that has a value wins:
 
 1. the control map;
-2. `properties.claudeSecurityPlugin.severity`, from Anthropic's `claude-security` plugin. The confidence comes from the same place. Unknown values are ignored;
+2. `properties.claudeSecurityPlugin.severity`, from Anthropic's `claude-security` plugin. Unknown values are ignored;
 3. `security-severity`, a CVSS-style score;
 4. the SARIF `level` of the result, then of the rule.
 
 A `claude-security` finding that is older than the scanned change keeps its real severity and stays `open`. Its evidence says that it is older, and the gate treats it like any other finding. Without a known severity it becomes `medium` (or the rule's default level), because its `level: note` states its age and not its severity.
+
+**Confidence.** The first of these that has a value wins:
+
+1. `low` for `open` and `review` results;
+2. `properties.claudeSecurityPlugin.confidence`;
+3. `properties["zizmor/confidence"]`, from zizmor;
+4. the rule's `precision`, a CodeQL convention;
+5. `medium`.
+
+At assurance level `high` a medium finding blocks a gate only when its confidence is `high`, so this value matters.
 
 **Control map.** Each entry maps a rule id glob to a control ID, or to an object with `control`, `severity` or both:
 

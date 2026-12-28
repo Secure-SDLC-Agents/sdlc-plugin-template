@@ -27,6 +27,12 @@ Severity, first match wins:
      claude-security finding that is older than the scanned change (always `note`).
 Such an older finding stays open, and its evidence says that it is older than the change.
 
+Confidence, first match wins:
+  1. `low` when the tool could not decide;
+  2. `properties.claudeSecurityPlugin.confidence`;
+  3. `properties["zizmor/confidence"]` (zizmor);
+  4. the rule's `precision`, then `medium`.
+
 The control map is a JSON object {"rules": {"<rule-id glob>": <entry>}}. An entry is a control
 id, or an object with `control`, `severity` or both. The first matching glob that sets a value
 wins, separately for each of the two.
@@ -160,9 +166,13 @@ def _severity(result: Dict[str, Any], rule: Dict[str, Any], older: bool, undecid
 def _confidence(result: Dict[str, Any], rule: Dict[str, Any], undecided: bool) -> str:
     if undecided:
         return "low"
-    rated = _rating(_claude_security(result).get("confidence"), CONFIDENCE_ORDER)
-    if rated:
-        return rated
+    for value in (
+        _claude_security(result).get("confidence"),
+        (result.get("properties") or {}).get("zizmor/confidence"),
+    ):
+        rated = _rating(value, CONFIDENCE_ORDER)
+        if rated:
+            return rated
     precision = str((rule.get("properties") or {}).get("precision", "")).lower()
     return PRECISION_TO_CONFIDENCE.get(precision, "medium")
 

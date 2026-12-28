@@ -27,6 +27,7 @@ All notable changes to this plugin are documented here. The format follows [Keep
 - `example-findings --output` writes only `.sdlc/findings/<name>.json` in the current folder. It refuses every other path, also when `..` or a symbolic link leads there, and also the name `sdlc.json`, which belongs to `sdlc-core` and never blocks a gate. It replaces the file atomically.
 - Duplicate findings: the most severe one is kept, not the first one.
 - `example-reviewer` writes no files. It returns its findings and `/example:review` saves them.
+- Converter: a finding's id contains the flagged code instead of its line number (sdlc-hub decision D23). An exception still matches when the code above it moves, and no longer matches when the flagged code changes. This changes every id once.
 
 ### Fixed
 - Converter: a suppressed SARIF result is no longer dropped. Before, a `nosemgrep` comment in a pull request removed the finding, although only `.sdlc/exceptions.yaml` may accept a risk.

@@ -296,6 +296,100 @@ class SeverityOverrideTests(unittest.TestCase):
         self.assertEqual(convert_one({}, self.MD5, {"*": {"severity": "high"}})["id"], plain["id"])
 
 
+class IdTests(unittest.TestCase):
+    """An id stands for the flagged code, because an exception in .sdlc/exceptions.yaml names it."""
+
+    SECRET = "FAKE-VALUE-MUST-NOT-LEAK"
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name).resolve() / "app"
+        self.folder.mkdir()
+
+    def ids(self, text: Optional[str], *lines: int, **result: object) -> list:
+        """The id of a result on each of `lines` of a.ts, which holds `text`."""
+        if text is not None:
+            (self.folder / "a.ts").write_text(text, encoding="utf-8")
+        results = [self.at(line, **result) for line in lines]
+        return [f["id"] for f in s2f.convert(sarif(*results), "APPSEC", source_dir=self.folder)]
+
+    @staticmethod
+    def at(line: int, end: Optional[int] = None, uri: str = "a.ts", **result: object) -> dict:
+        region = {"startLine": line, **({"endLine": end} if end else {})}
+        return {"locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}], **result}
+
+    def test_moved_or_reindented_code_keeps_its_id(self) -> None:
+        before = self.ids("run(input);\n", 1)
+        self.assertEqual(self.ids("// new\n// new\n    run(input);\r\n", 3), before)
+
+    def test_changed_code_gets_another_id(self) -> None:
+        before = self.ids(f'const key = "{self.SECRET}";\n', 1)
+        self.assertNotEqual(self.ids('const key = "another value";\n', 1), before)
+
+    def test_every_flagged_line_counts(self) -> None:
+        before = self.ids("run(\n  one\n);\n", 1, end=3)
+        self.assertNotEqual(self.ids("run(\n  two\n);\n", 1, end=3), before)
+
+    def test_equal_code_on_several_lines_is_numbered(self) -> None:
+        one = self.ids("run(input);\n", 1)
+        two = self.ids("run(input);\nrun(input);\n", 2, 1)
+        self.assertEqual(len(set(two)), 2)
+        self.assertEqual(two[1:], one)  # by line, not by the order in the report
+
+    def test_the_same_line_twice_is_one_finding(self) -> None:
+        self.assertEqual(len(set(self.ids("run(a); run(b);\n", 1, 1))), 1)
+
+    def test_a_line_hash_of_the_tool_wins(self) -> None:
+        own = {"partialFingerprints": {"primaryLocationLineHash": "abc:1"}}
+        self.assertEqual(len(set(self.ids("one\ntwo\n", 1, 2, **own))), 1)
+        other = {"partialFingerprints": {"primaryLocationLineHash": "def:1"}}
+        self.assertNotEqual(self.ids("one\n", 1, **own), self.ids("one\n", 1, **other))
+        for unusable in ({}, {"primaryLocationLineHash": ""}, {"primaryLocationLineHash": 7}):
+            with self.subTest(unusable):
+                self.assertEqual(self.ids("one\n", 1, partialFingerprints=unusable), self.ids("one\n", 1))
+
+    def test_the_line_counts_when_the_code_cannot_be_read(self) -> None:
+        self.assertEqual(len(set(self.ids(None, 1, 2))), 2)  # no such file
+        self.assertEqual(len(set(self.ids("one line", 8, 9))), 2)  # the file is shorter
+
+    def test_a_result_without_a_line_has_a_stable_id(self) -> None:
+        whole_file = {"locations": [{"physicalLocation": {"artifactLocation": {"uri": "a.ts"}}}]}
+        ids = [f["id"] for text in ("one", "two") for f in self.convert_with(text, whole_file, whole_file)]
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(set(ids)), 1)
+
+    def convert_with(self, text: str, *results: dict) -> list:
+        (self.folder / "a.ts").write_text(text, encoding="utf-8")
+        return s2f.convert(sarif(*results), "APPSEC", source_dir=self.folder)
+
+    def test_only_files_inside_the_folder_are_read(self) -> None:
+        outside = self.folder.parent / "outside.ts"
+        (self.folder / "link.ts").symlink_to(outside)
+        for uri in ("../outside.ts", "link.ts", outside.as_uri(), "bad\0name.ts", "a" * 5000):
+            with self.subTest(uri[:40]):
+                ids = []
+                for text in ("one", "two"):
+                    outside.write_text(text, encoding="utf-8")
+                    ids += [f["id"] for f in s2f.convert(sarif(self.at(1, uri=uri)), "APPSEC", source_dir=self.folder)]
+                self.assertEqual(ids[0], ids[1])
+
+    def test_the_code_is_only_hashed(self) -> None:
+        findings = self.convert_with(f'const key = "{self.SECRET}";\n', self.at(1))
+        self.assertNotIn(self.SECRET, json.dumps(findings))
+
+    def test_the_command_reads_the_current_folder(self) -> None:
+        report = self.folder.parent / "report.sarif"
+        report.write_text(json.dumps(sarif(self.at(2))), encoding="utf-8")
+        (self.folder / "a.ts").write_text("// new\nrun(input);\n", encoding="utf-8")
+        previous, out = Path.cwd(), io.StringIO()
+        os.chdir(self.folder)
+        self.addCleanup(os.chdir, previous)
+        with redirect_stdout(out):
+            self.assertEqual(s2f.main(["--domain", "APPSEC", str(report)]), 0)
+        self.assertEqual([f["id"] for f in json.loads(out.getvalue())["findings"]], self.ids("run(input);\n", 1))
+
+
 class TitleTests(unittest.TestCase):
     PLACEHOLDER = {"id": "js.md5", "name": "js.md5", "shortDescription": {"text": "Semgrep Finding: js.md5"}}
 

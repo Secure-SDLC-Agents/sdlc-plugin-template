@@ -10,7 +10,8 @@ Design rules (ADR-0003):
   * Python 3.9+, standard library only.
   * Never copies code snippets out of SARIF: secret scanners such as gitleaks put the
     secret value in the snippet. Evidence is built from the rule id and message only.
-  * Finding ids are stable fingerprints, so the same issue keeps its id across runs.
+  * Finding ids are stable fingerprints, so the same issue keeps its id across runs, also when the
+    code above it moves. See "Ids" below.
 
 Which results become findings (SARIF `kind`, default `fail`):
   * `pass`, `notApplicable` and `informational` say that there is no problem: skipped.
@@ -42,6 +43,15 @@ The control map is a JSON object {"rules": {"<rule-id glob>": <entry>}}. An entr
 id, or an object with `control`, `severity` or both. The first matching glob that sets a value
 wins, separately for each of the two.
 
+Ids are sha256(tool|rule|path|title|n|code), cut to 12 hex characters. An exception names an id, so
+the id stands for the code that the owner accepted:
+  * `code` is the flagged text (its lines joined, white space collapsed, 200 characters), read from the
+    file in the current folder. It never leaves this script, except inside the hash.
+  * `n` is 1, 2, ... when the same text is flagged on several lines of one file.
+  * A result with `partialFingerprints.primaryLocationLineHash` uses that value as `code`, and `n` is 1.
+    CodeQL sets it, and a caller can set it for text that is not in the current files (git history).
+  * The line number is `code` only when the text cannot be read.
+
 --output writes only .sdlc/findings/<name>.json inside the current folder, because sdlc-gate
 reads nothing else and commands may pre-approve this helper. It refuses the name sdlc.json: that
 file belongs to sdlc-core, and sdlc-gate never lets its findings block.
@@ -62,7 +72,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import unquote, urlparse
 
 SCHEMA = "sdlc-findings/v1"
@@ -73,6 +83,7 @@ NO_PROBLEM_KINDS = ("pass", "notApplicable", "informational")
 UNDECIDED_KINDS = ("open", "review")
 CLAUDE_SECURITY_SEVERITIES = ("critical", "high", "medium", "low")
 CORE_FINDINGS_NAME = "sdlc.json"  # written by sdlc-core; sdlc-gate never lets it block
+LINE_HASH = "primaryLocationLineHash"  # SARIF partialFingerprints: a tool's own hash of the flagged text
 SEMGREP_PLACEHOLDER = "Semgrep Finding: "  # Semgrep CE's shortDescription: this and the rule id
 LEVEL_TO_SEVERITY = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 PRECISION_TO_CONFIDENCE = {"very-high": "high", "high": "high", "medium": "medium", "low": "low"}
@@ -83,6 +94,8 @@ CWE_RE = re.compile(r"\bCWE-\d+\b", re.IGNORECASE)
 MAX_TITLE = 200
 MAX_EVIDENCE = 1000
 MAX_REMEDIATION = 2000
+MAX_CODE = 200
+MAX_SOURCE_BYTES = 5_000_000
 
 # Rule-id glob -> control id, or {"control": ..., "severity": ...} with at least one of the two.
 ControlMap = Dict[str, Union[str, Dict[str, str]]]
@@ -247,9 +260,52 @@ def _mapped(rule_id: str, control_map: ControlMap, key: str) -> Optional[str]:
     return None
 
 
-def fingerprint(domain: str, tool: str, rule_id: str, location: Dict[str, Any], title: str) -> str:
-    key = "|".join([tool, rule_id, location.get("path", ""), str(location.get("line", "")), title])
-    return f"{domain}-F-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+class Sources:
+    """The flagged text of the scanned files, read only inside one folder and only to be hashed."""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder.resolve()
+        self._files: Dict[str, Optional[List[str]]] = {}
+
+    def _lines(self, path: str) -> Optional[List[str]]:
+        if path not in self._files:
+            lines = None
+            with contextlib.suppress(OSError, ValueError, RuntimeError):  # no such file, or a path no file can have
+                file = (self._folder / path).resolve()
+                if self._folder in file.parents and file.is_file() and file.stat().st_size <= MAX_SOURCE_BYTES:
+                    lines = file.read_bytes().decode("utf-8", "replace").split("\n")
+            self._files[path] = lines
+        return self._files[path]
+
+    def code(self, location: Dict[str, Any]) -> str:
+        """The text at `location`, or its line number when there is no such text."""
+        start = location.get("line")
+        if start is None:
+            return ""
+        lines = self._lines(location["path"])
+        if lines is None or start > len(lines):
+            return f"line {start}"
+        return " ".join(" ".join(lines[start - 1 : location.get("end_line", start)]).split())[:MAX_CODE]
+
+
+def fingerprint(domain: str, tool: str, rule_id: str, path: str, title: str, code: str, number: int) -> str:
+    key = "|".join([tool, rule_id, path, title, str(number), code])
+    return f"{domain}-F-{hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}"
+
+
+def _set_ids(domain: str, found: List[Tuple[Dict[str, Any], str, bool]]) -> None:
+    """Set the id of each finding in `found`: (finding, code, whether `code` is the tool's own hash)."""
+    keyed = []
+    lines: Dict[Tuple[str, ...], Set[int]] = {}
+    for finding, code, own_hash in found:
+        source, location = finding["source"], finding["location"]
+        key = (source["name"], source["rule_id"], location["path"], finding["title"], code)
+        line = location.get("line", 0)
+        lines.setdefault(key, set()).add(line)
+        keyed.append((finding, key, line, own_hash))
+    numbers = {(key, line): n for key, where in lines.items() for n, line in enumerate(sorted(where), start=1)}
+    for finding, key, line, own_hash in keyed:
+        finding["id"] = fingerprint(domain, *key, 1 if own_hash else numbers[key, line])
 
 
 def convert(
@@ -258,14 +314,20 @@ def convert(
     control_map: Optional[ControlMap] = None,
     base_dir: Optional[Path] = None,
     today: Optional[str] = None,
+    source_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Return findings (dicts in sdlc-findings/v1 shape) for one SARIF document."""
+    """Return findings (dicts in sdlc-findings/v1 shape) for one SARIF document.
+
+    `base_dir` makes absolute paths in the report relative; `source_dir` holds the scanned files.
+    Both default to the current folder.
+    """
     if not isinstance(sarif, dict) or not isinstance(sarif.get("runs"), list):
         raise InputError("not a SARIF document: missing 'runs' array")
     control_map = control_map or {}
     base_dir = base_dir or Path.cwd()
     today = today or dt.date.today().isoformat()
-    findings: List[Dict[str, Any]] = []
+    sources = Sources(source_dir or Path.cwd())
+    found: List[Tuple[Dict[str, Any], str, bool]] = []
     for run in sarif["runs"]:
         driver = ((run.get("tool") or {}).get("driver") or {})
         tool_name = str(driver.get("name") or "unknown-tool")
@@ -298,7 +360,7 @@ def convert(
                 evidence.append(f"The control map sets this rule to {severity}; the tool rated it {tool_severity}.")
             evidence.append(message or title)
             finding: Dict[str, Any] = {
-                "id": fingerprint(domain, tool_name, rule_id, location, title),
+                "id": "",  # set by _set_ids, which needs all findings
                 "severity": severity,
                 "confidence": _confidence(result, rule, undecided),
                 "title": title,
@@ -317,8 +379,11 @@ def convert(
             remediation = _text(rule.get("help")) or _text(rule.get("fullDescription"))
             if remediation:
                 finding["remediation"] = _truncate(remediation, MAX_REMEDIATION)
-            findings.append(finding)
-    return findings
+            line_hash = (result.get("partialFingerprints") or {}).get(LINE_HASH)
+            own_hash = isinstance(line_hash, str) and line_hash != ""
+            found.append((finding, line_hash if own_hash else sources.code(location), own_hash))
+    _set_ids(domain, found)
+    return [finding for finding, _, _ in found]
 
 
 def _rank(finding: Dict[str, Any]) -> Tuple[int, int]:

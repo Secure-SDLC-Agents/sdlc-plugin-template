@@ -29,6 +29,8 @@ All notable changes to this plugin are documented here. The format follows [Keep
 - `example-reviewer` writes no files. It returns its findings and `/example:review` saves them.
 
 ### Fixed
+- Converter: a suppressed SARIF result is no longer dropped. Before, a `nosemgrep` comment in a pull request removed the finding, although only `.sdlc/exceptions.yaml` may accept a risk.
+- Converter: the confidence of Semgrep's findings comes from the rule's confidence tag. Before, all of them were `high`.
 - Converter: SARIF results with `kind` `pass`, `notApplicable` or `informational` are no longer findings. `open` and `review` stay findings with low confidence.
 - Converter: a `claude-security` finding that is older than the scanned change keeps its real severity instead of `low`, and its evidence says that it is older.
 - Converter: Semgrep CE findings use the result's message as title instead of "Semgrep Finding: <rule id>". This changes their ids once, because the title is part of the fingerprint.

@@ -3,7 +3,7 @@
 
 Usage:
   sarif_to_findings.py --domain APPSEC [--producer NAME] [--control-map MAP.json]
-                       [--base-dir DIR] [--output FILE] [--fail-on SEVERITY]
+                       [--base-dir DIR] [--output .sdlc/findings/NAME.json] [--fail-on SEVERITY]
                        REPORT.sarif [REPORT.sarif ...]
 
 Design rules (ADR-0003):
@@ -12,28 +12,57 @@ Design rules (ADR-0003):
     secret value in the snippet. Evidence is built from the rule id and message only.
   * Finding ids are stable fingerprints, so the same issue keeps its id across runs.
 
-The control map is a JSON object {"rules": {"<rule-id glob>": "<CONTROL-ID>"}}; the first
-matching glob wins.
+Which results become findings (SARIF `kind`, default `fail`):
+  * `pass`, `notApplicable` and `informational` say that there is no problem: skipped.
+  * `open` and `review` say that the tool could not decide. They stay findings, because "not
+    decided" is not "passed": status open, confidence low, and the evidence says so.
+  * A kind we do not know is treated as `fail`.
+
+Severity, first match wins:
+  1. the control map;
+  2. `properties.claudeSecurityPlugin.severity` (Anthropic's claude-security plugin);
+  3. `security-severity`, a CVSS-style score;
+  4. the result's `level`, then the rule's default level, then `warning`. The result's level is
+     left out when it is not a rating: `none` on an undecided result, and any level on a
+     claude-security finding that is older than the scanned change (always `note`).
+Such an older finding stays open, and its evidence says that it is older than the change.
+
+The control map is a JSON object {"rules": {"<rule-id glob>": <entry>}}. An entry is a control
+id, or an object with `control`, `severity` or both. The first matching glob that sets a value
+wins, separately for each of the two.
+
+--output writes only .sdlc/findings/<name>.json inside the current folder, because sdlc-gate
+reads nothing else and commands may pre-approve this helper. It refuses the name sdlc.json: that
+file belongs to sdlc-core, and sdlc-gate never lets its findings block.
 
 Exit codes: 0 = converted (and nothing at or above --fail-on), 1 = findings at or above
---fail-on, 2 = usage or input error.
+--fail-on, 2 = usage, input or output error.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urlparse
 
 SCHEMA = "sdlc-findings/v1"
 PRODUCER_VERSION = "0.1.0"
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
+CONFIDENCE_ORDER = ("high", "medium", "low")
+NO_PROBLEM_KINDS = ("pass", "notApplicable", "informational")
+UNDECIDED_KINDS = ("open", "review")
+CLAUDE_SECURITY_SEVERITIES = ("critical", "high", "medium", "low")
+CORE_FINDINGS_NAME = "sdlc.json"  # written by sdlc-core; sdlc-gate never lets it block
+SEMGREP_PLACEHOLDER = "Semgrep Finding: "  # Semgrep CE's shortDescription: this and the rule id
 LEVEL_TO_SEVERITY = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 PRECISION_TO_CONFIDENCE = {"very-high": "high", "high": "high", "medium": "medium", "low": "low"}
 CONTROL_RE = re.compile(r"^(CORE|ARCH|APPSEC|TEST|CICD|IAC|CLOUD|NET|HARD|QA|REL|SRE|AI|GRC)-[0-9]{3}$")
@@ -43,9 +72,12 @@ MAX_TITLE = 200
 MAX_EVIDENCE = 1000
 MAX_REMEDIATION = 2000
 
+# Rule-id glob -> control id, or {"control": ..., "severity": ...} with at least one of the two.
+ControlMap = Dict[str, Union[str, Dict[str, str]]]
+
 
 class InputError(Exception):
-    """Raised for unreadable or invalid input."""
+    """Raised for unreadable or invalid input, and for an output path we do not write to."""
 
 
 def severity_from_score(score: float) -> str:
@@ -93,7 +125,22 @@ def _rule_for(result: Dict[str, Any], run: Dict[str, Any], rules: Dict[str, Dict
     return {"id": rule_id} if rule_id else {}
 
 
-def _severity(result: Dict[str, Any], rule: Dict[str, Any]) -> str:
+def _claude_security(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The property bag of Anthropic's claude-security plugin, or {} for any other tool."""
+    bag = (result.get("properties") or {}).get("claudeSecurityPlugin")
+    return bag if isinstance(bag, dict) else {}
+
+
+def _rating(value: Any, allowed: Sequence[str]) -> Optional[str]:
+    """`value` in lower case when it is one of `allowed`; None for anything else."""
+    rating = value.lower() if isinstance(value, str) else None
+    return rating if rating in allowed else None
+
+
+def _severity(result: Dict[str, Any], rule: Dict[str, Any], older: bool, undecided: bool) -> str:
+    rated = _rating(_claude_security(result).get("severity"), CLAUDE_SECURITY_SEVERITIES)
+    if rated:
+        return rated
     props: Dict[str, Any] = {}
     props.update(rule.get("properties") or {})
     props.update(result.get("properties") or {})
@@ -103,13 +150,28 @@ def _severity(result: Dict[str, Any], rule: Dict[str, Any]) -> str:
             return severity_from_score(float(score))
         except (TypeError, ValueError):
             pass
-    level = result.get("level") or (rule.get("defaultConfiguration") or {}).get("level") or "warning"
+    level = result.get("level")
+    if older or (undecided and level == "none"):
+        level = None  # it states the age, or that nothing was decided, and not a severity
+    level = level or (rule.get("defaultConfiguration") or {}).get("level") or "warning"
     return LEVEL_TO_SEVERITY.get(level, "medium")
 
 
-def _confidence(rule: Dict[str, Any]) -> str:
+def _confidence(result: Dict[str, Any], rule: Dict[str, Any], undecided: bool) -> str:
+    if undecided:
+        return "low"
+    rated = _rating(_claude_security(result).get("confidence"), CONFIDENCE_ORDER)
+    if rated:
+        return rated
     precision = str((rule.get("properties") or {}).get("precision", "")).lower()
     return PRECISION_TO_CONFIDENCE.get(precision, "medium")
+
+
+def _title(rule: Dict[str, Any], rule_id: str, message: str) -> str:
+    description = _text(rule.get("shortDescription"))
+    if description.startswith(SEMGREP_PLACEHOLDER):
+        description = message
+    return _truncate(description or str(rule.get("name") or "") or message or rule_id, MAX_TITLE)
 
 
 def _relative_path(uri: str, base_dir: Path) -> str:
@@ -156,10 +218,12 @@ def _references(rule: Dict[str, Any], message: str) -> List[str]:
     return refs
 
 
-def _control(rule_id: str, control_map: Dict[str, str]) -> Optional[str]:
-    for pattern, control in control_map.items():
-        if fnmatch.fnmatchcase(rule_id, pattern):
-            return control
+def _mapped(rule_id: str, control_map: ControlMap, key: str) -> Optional[str]:
+    """The `key` ("control" or "severity") of the first matching entry that sets it."""
+    for pattern, entry in control_map.items():
+        value = ({"control": entry} if isinstance(entry, str) else entry).get(key)
+        if value and fnmatch.fnmatchcase(rule_id, pattern):
+            return value
     return None
 
 
@@ -171,7 +235,7 @@ def fingerprint(domain: str, tool: str, rule_id: str, location: Dict[str, Any], 
 def convert(
     sarif: Dict[str, Any],
     domain: str,
-    control_map: Optional[Dict[str, str]] = None,
+    control_map: Optional[ControlMap] = None,
     base_dir: Optional[Path] = None,
     today: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
@@ -190,21 +254,34 @@ def convert(
         for result in run.get("results") or []:
             if (result.get("suppressions") or []) or result.get("baselineState") == "absent":
                 continue
+            kind = result.get("kind")
+            if kind in NO_PROBLEM_KINDS:
+                continue
+            undecided = kind in UNDECIDED_KINDS
+            older = _claude_security(result).get("older_than_the_change") is True
             rule = _rule_for(result, run, rules)
             rule_id = str(rule.get("id") or result.get("ruleId") or "unknown-rule")
             message = _text(result.get("message"))
-            title = _truncate(
-                _text(rule.get("shortDescription")) or str(rule.get("name") or "") or message or rule_id,
-                MAX_TITLE,
-            )
+            title = _title(rule, rule_id, message)
             location = _location(result, base_dir)
+            tool_severity = _severity(result, rule, older, undecided)
+            severity = _mapped(rule_id, control_map, "severity") or tool_severity
+            # The notes come before the message, so shortening never drops them.
+            evidence = [f"{tool_name} rule {rule_id}:"]
+            if older:
+                evidence.append("Older than the scanned change.")
+            if undecided:
+                evidence.append(f"The tool did not decide whether this is a problem (kind: {kind}); check it by hand.")
+            if severity != tool_severity:
+                evidence.append(f"The control map sets this rule to {severity}; the tool rated it {tool_severity}.")
+            evidence.append(message or title)
             finding: Dict[str, Any] = {
                 "id": fingerprint(domain, tool_name, rule_id, location, title),
-                "severity": _severity(result, rule),
-                "confidence": _confidence(rule),
+                "severity": severity,
+                "confidence": _confidence(result, rule, undecided),
                 "title": title,
                 "location": location,
-                "evidence": _truncate(f"{tool_name} rule {rule_id}: {message or title}", MAX_EVIDENCE),
+                "evidence": _truncate(" ".join(evidence), MAX_EVIDENCE),
                 "references": _references(rule, message),
                 "source": {"type": "tool", "name": tool_name, "rule_id": rule_id},
                 "status": "open",
@@ -212,7 +289,7 @@ def convert(
             }
             if tool_version:
                 finding["source"]["version"] = str(tool_version)
-            control = _control(rule_id, control_map)
+            control = _mapped(rule_id, control_map, "control")
             if control:
                 finding["control"] = control
             remediation = _text(rule.get("help")) or _text(rule.get("fullDescription"))
@@ -222,11 +299,17 @@ def convert(
     return findings
 
 
+def _rank(finding: Dict[str, Any]) -> Tuple[int, int]:
+    return SEVERITY_ORDER.index(finding["severity"]), CONFIDENCE_ORDER.index(finding["confidence"])
+
+
 def merge(findings: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """De-duplicate by id and sort by severity, then path, then line."""
+    """De-duplicate by id, keeping the most severe, and sort by severity, then path, then line."""
     unique: Dict[str, Dict[str, Any]] = {}
     for finding in findings:
-        unique.setdefault(finding["id"], finding)
+        known = unique.setdefault(finding["id"], finding)
+        if _rank(finding) < _rank(known):
+            unique[finding["id"]] = finding
     return sorted(
         unique.values(),
         key=lambda f: (
@@ -256,17 +339,61 @@ def _load_json(path: Path, what: str) -> Any:
         raise InputError(f"{what} {path} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
 
 
-def _load_control_map(path: Optional[Path]) -> Dict[str, str]:
+def _load_control_map(path: Optional[Path]) -> ControlMap:
     if path is None:
         return {}
     data = _load_json(path, "control map")
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, dict):
         raise InputError(f"control map {path} must be an object with a 'rules' object")
-    for pattern, control in rules.items():
-        if not isinstance(control, str) or not CONTROL_RE.match(control):
-            raise InputError(f"control map {path}: '{pattern}' maps to invalid control id {control!r}")
+    for pattern, entry in rules.items():
+        where = f"control map {path}: '{pattern}'"
+        fields = {"control": entry} if isinstance(entry, str) else entry
+        if not isinstance(fields, dict) or not fields or not set(fields) <= {"control", "severity"}:
+            raise InputError(f"{where} must be a control id or an object with 'control', 'severity' or both")
+        if "control" in fields and not (isinstance(fields["control"], str) and CONTROL_RE.match(fields["control"])):
+            raise InputError(f"{where} maps to invalid control id {fields['control']!r}")
+        if "severity" in fields and fields["severity"] not in SEVERITY_ORDER:
+            allowed = ", ".join(SEVERITY_ORDER)
+            raise InputError(f"{where} sets invalid severity {fields['severity']!r}; use one of {allowed}")
     return rules
+
+
+def _output_file(output: Path, project: Path) -> Path:
+    """Return the file --output names if it is <project>/.sdlc/findings/<name>.json; raise InputError otherwise.
+
+    `project` is an absolute path without symbolic links.
+    """
+    folder = project / ".sdlc" / "findings"
+    for path in (folder.parent, folder, folder / output.name):
+        if path.is_symlink():
+            raise InputError(f"{path} is a symbolic link; --output writes only to a real file and folder")
+    if (
+        not output.name.endswith(".json")
+        or (project / output).parent.resolve() != folder
+        or (folder / output.name).is_dir()
+    ):
+        raise InputError(f"--output must be .sdlc/findings/<name>.json in the current folder ({project}), got {output}")
+    if output.name.casefold() == CORE_FINDINGS_NAME:  # SDLC.json is the same file on macOS
+        raise InputError(f"{output} belongs to sdlc-core and never blocks a gate; use the plugin's own name")
+    return folder / output.name
+
+
+def _write(target: Path, text: str) -> None:
+    """Write a temporary file next to the target, then rename it, so a link is never followed."""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temporary, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
+    except OSError as exc:
+        raise InputError(f"cannot write {target}: {exc.strerror or exc}") from exc
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -274,9 +401,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("reports", nargs="+", type=Path, help="SARIF files")
     parser.add_argument("--domain", required=True, help="finding id prefix, e.g. APPSEC")
     parser.add_argument("--producer", default="sarif-to-findings", help="producer name written to the output")
-    parser.add_argument("--control-map", type=Path, help='JSON: {"rules": {"<glob>": "<CONTROL-ID>"}}')
+    parser.add_argument(
+        "--control-map",
+        type=Path,
+        help='JSON: {"rules": {"<glob>": "<CONTROL-ID>" or {"control": "<CONTROL-ID>", "severity": "<SEVERITY>"}}}',
+    )
     parser.add_argument("--base-dir", type=Path, default=Path.cwd(), help="make absolute paths relative to this")
-    parser.add_argument("--output", type=Path, help="write here instead of stdout")
+    parser.add_argument("--output", type=Path, help="write .sdlc/findings/<name>.json instead of stdout")
     parser.add_argument("--fail-on", choices=SEVERITY_ORDER, help="exit 1 if any finding is at or above this")
     args = parser.parse_args(argv)
 
@@ -284,21 +415,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: --domain must be upper-case letters/digits, got {args.domain!r}", file=sys.stderr)
         return 2
     try:
+        target = _output_file(args.output, Path.cwd().resolve()) if args.output else None
         control_map = _load_control_map(args.control_map)
         collected: List[Dict[str, Any]] = []
         for report in args.reports:
             collected.extend(convert(_load_json(report, "SARIF report"), args.domain, control_map, args.base_dir))
+        findings = merge(collected)
+        text = json.dumps(document(findings, args.producer), indent=2, ensure_ascii=False) + "\n"
+        if target:
+            _write(target, text)
+        else:
+            sys.stdout.write(text)
     except InputError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
-    findings = merge(collected)
-    text = json.dumps(document(findings, args.producer), indent=2, ensure_ascii=False) + "\n"
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text, encoding="utf-8")
-    else:
-        sys.stdout.write(text)
 
     if args.fail_on:
         threshold = SEVERITY_ORDER.index(args.fail_on)

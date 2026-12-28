@@ -53,6 +53,54 @@ claude plugin eval . --ablation none --no-publish --max-cost-usd 2
 - While tuning, run one case once: add `--case <name> --runs 1`.
 - An eval run cannot ask for permission. When a case runs a helper, grant it by name and by full path: `--allow-tools "Bash(example-findings *)" "Bash($PWD/bin/example-findings *)"`.
 
+## Findings converter
+
+`bin/example-findings` turns SARIF 2.1.0 reports into one `sdlc-findings/v1` document. Python 3.9 or later, standard library only.
+
+```bash
+example-findings --domain APPSEC --producer example --control-map map.json \
+  --output .sdlc/findings/example.json semgrep.sarif
+```
+
+**Which results become findings.** SARIF gives each result a `kind`; the default is `fail`.
+
+| `kind` | Result |
+|---|---|
+| `fail`, missing or unknown | A finding |
+| `pass`, `notApplicable`, `informational` | Skipped: the tool says there is no problem |
+| `open`, `review` | A finding with `confidence: low`. The tool could not decide, and "not decided" is not "passed", so a person checks it. The evidence says so |
+
+An `open` or `review` finding can still block a gate, like any other finding of its severity. Fix it, or accept the risk with an owner and an end date.
+
+**Severity.** The first of these that has a value wins:
+
+1. the control map;
+2. `properties.claudeSecurityPlugin.severity`, from Anthropic's `claude-security` plugin. The confidence comes from the same place. Unknown values are ignored;
+3. `security-severity`, a CVSS-style score;
+4. the SARIF `level` of the result, then of the rule.
+
+A `claude-security` finding that is older than the scanned change keeps its real severity and stays `open`. Its evidence says that it is older, and the gate treats it like any other finding. Without a known severity it becomes `medium` (or the rule's default level), because its `level: note` states its age and not its severity.
+
+**Control map.** Each entry maps a rule id glob to a control ID, or to an object with `control`, `severity` or both:
+
+```json
+{
+  "rules": {
+    "*.md5-used-as-password": { "control": "APPSEC-001", "severity": "critical" },
+    "generic.secrets.*": { "severity": "high" },
+    "javascript.*": "APPSEC-002"
+  }
+}
+```
+
+- The first matching entry that sets a value wins, separately for control and severity. Put specific globs first.
+- When the map changes a severity, the evidence names both values.
+- Use it to correct a scanner's rating for every app. Do not lower a severity to get one app through a gate: that needs an entry in `.sdlc/exceptions.yaml`, with an owner and an end date.
+
+**Output.** `--output` writes only `.sdlc/findings/<name>.json` in the current folder, so run it from the project root. It refuses every other path, also when `..` or a symbolic link leads there. It also refuses the name `sdlc.json` in any case: that file belongs to `sdlc-core`, and `sdlc-gate` never lets its findings block. Use the plugin's own name. Without `--output` the document goes to standard output.
+
+**Exit codes.** 0: converted. 1: a finding is at or above `--fail-on`. 2: usage, input or output error.
+
 ## Release
 
 1. Merge the change through a PR, with Conventional Commit messages and an updated `CHANGELOG.md` and `version` in `plugin.json`.

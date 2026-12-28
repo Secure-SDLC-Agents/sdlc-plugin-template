@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -16,11 +18,35 @@ sys.path.insert(0, str(HERE.parent))
 import sarif_to_findings as s2f  # noqa: E402
 
 FIXTURE = HERE / "fixtures" / "sample.sarif"
+CLAUDE_SECURITY = HERE / "fixtures" / "claude-security.sarif"
 ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-F-[0-9a-f]{12}$")
 
 
 def load_fixture() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def sarif(*results: dict, rule: Optional[dict] = None, tool: str = "scanner") -> dict:
+    """A SARIF document with one run, one rule (id "r1" unless `rule` says otherwise) and `results`."""
+    rule = {"id": "r1", "shortDescription": {"text": "A rule"}, **(rule or {})}
+    full = [
+        {
+            "ruleId": rule["id"],
+            "message": {"text": f"message {number}"},
+            "locations": [
+                {"physicalLocation": {"artifactLocation": {"uri": "a.ts"}, "region": {"startLine": number}}}
+            ],
+            **result,
+        }
+        for number, result in enumerate(results, start=1)
+    ]
+    return {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool, "rules": [rule]}}, "results": full}]}
+
+
+def convert_one(result: dict, rule: Optional[dict] = None, control_map: Optional[dict] = None) -> dict:
+    findings = s2f.convert(sarif(result, rule=rule), "APPSEC", control_map)
+    assert len(findings) == 1, findings
+    return findings[0]
 
 
 class ConvertTests(unittest.TestCase):
@@ -94,6 +120,159 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(s2f.severity_from_score(0.0), "info")
 
 
+class KindTests(unittest.TestCase):
+    def test_results_that_are_not_a_failure_are_skipped(self) -> None:
+        for kind in ("pass", "notApplicable", "informational"):
+            with self.subTest(kind):
+                self.assertEqual(s2f.convert(sarif({"kind": kind, "level": "none"}, {"kind": kind}), "APPSEC"), [])
+
+    def test_fail_missing_and_unknown_kinds_are_findings(self) -> None:
+        # An unknown kind is not proof that the check passed.
+        for result in ({"kind": "fail"}, {}, {"kind": "Pass"}, {"kind": "something-new"}, {"kind": ["pass"]}):
+            with self.subTest(result):
+                finding = convert_one({"level": "error", **result})
+                self.assertEqual((finding["severity"], finding["confidence"]), ("high", "medium"))
+                self.assertNotIn("did not decide", finding["evidence"])
+
+    def test_open_and_review_stay_findings_with_low_confidence(self) -> None:
+        rule = {"properties": {"precision": "very-high"}}
+        for kind in ("open", "review"):
+            with self.subTest(kind):
+                finding = convert_one({"kind": kind, "level": "none"}, rule)
+                self.assertEqual((finding["status"], finding["confidence"]), ("open", "low"))
+                self.assertIn(f"did not decide whether this is a problem (kind: {kind})", finding["evidence"])
+
+    def test_severity_of_an_undecided_result(self) -> None:
+        # SARIF makes the level of these results "none", which is not a rating. The rule's default is.
+        default_error = {"defaultConfiguration": {"level": "error"}}
+        self.assertEqual(convert_one({"kind": "review", "level": "none"}, default_error)["severity"], "high")
+        self.assertEqual(convert_one({"kind": "review"}, default_error)["severity"], "high")
+        self.assertEqual(convert_one({"kind": "open", "level": "none"})["severity"], "medium")
+        # zizmor reports its informational findings as kind "review" with level "note".
+        self.assertEqual(convert_one({"kind": "review", "level": "note"}, default_error)["severity"], "low")
+
+    def test_level_none_of_a_failure_is_still_info(self) -> None:
+        self.assertEqual(convert_one({"level": "none"})["severity"], "info")
+
+
+class ClaudeSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        document = json.loads(CLAUDE_SECURITY.read_text(encoding="utf-8"))
+        self.by_name = {}
+        for finding in s2f.convert(document, "APPSEC"):
+            name = next(word for word in finding["evidence"].split() if re.fullmatch(r"(new|old|unknown)-\w+:", word))
+            self.by_name[name.rstrip(":")] = finding
+
+    def rating(self, name: str) -> tuple:
+        return self.by_name[name]["severity"], self.by_name[name]["confidence"]
+
+    def test_severity_and_confidence_come_from_the_property_bag(self) -> None:
+        self.assertEqual(self.rating("new-critical"), ("critical", "high"))
+        self.assertEqual(self.rating("new-high"), ("high", "low"))
+
+    def test_unknown_values_are_ignored(self) -> None:
+        self.assertEqual(self.rating("unknown-values"), ("high", "medium"))
+        for bag in (None, "CRITICAL", ["CRITICAL"], {}, {"severity": None}, {"severity": ["CRITICAL"]}):
+            with self.subTest(bag):
+                finding = convert_one({"level": "error", "properties": {"claudeSecurityPlugin": bag}})
+                self.assertEqual((finding["severity"], finding["confidence"]), ("high", "medium"))
+
+    def test_one_valid_value_is_enough(self) -> None:
+        finding = convert_one({"properties": {"claudeSecurityPlugin": {"severity": "LOW", "confidence": "sure"}}})
+        self.assertEqual((finding["severity"], finding["confidence"]), ("low", "medium"))
+
+    def test_older_finding_keeps_its_severity_and_says_so(self) -> None:
+        old = self.by_name["old-critical"]
+        self.assertEqual(self.rating("old-critical"), ("critical", "medium"))
+        self.assertEqual(old["status"], "open")
+        self.assertIn("Older than the scanned change.", old["evidence"])
+        self.assertNotIn("Older than", self.by_name["new-critical"]["evidence"])
+
+    def test_older_finding_without_a_known_severity_is_not_low(self) -> None:
+        # Its level "note" stands for its age, so it says nothing about the severity.
+        self.assertEqual(self.rating("old-unrated"), ("medium", "medium"))
+
+    def test_only_true_marks_an_older_finding(self) -> None:
+        for value in (False, None, "true", 1):
+            with self.subTest(value):
+                bag = {"severity": "HIGH", "older_than_the_change": value}
+                finding = convert_one({"properties": {"claudeSecurityPlugin": bag}})
+                self.assertNotIn("Older than", finding["evidence"])
+
+    def test_age_survives_a_long_message(self) -> None:
+        bag = {"severity": "HIGH", "older_than_the_change": True}
+        finding = convert_one({"message": {"text": "x" * 5000}, "properties": {"claudeSecurityPlugin": bag}})
+        self.assertIn("Older than the scanned change.", finding["evidence"])
+        self.assertEqual(len(finding["evidence"]), 1000)
+
+
+class SeverityOverrideTests(unittest.TestCase):
+    MD5 = {"id": "javascript.audit.md5-password", "defaultConfiguration": {"level": "warning"}}
+
+    def test_entry_can_set_control_and_severity(self) -> None:
+        control_map = {"*.md5-password": {"control": "APPSEC-007", "severity": "critical"}}
+        finding = convert_one({}, self.MD5, control_map)
+        self.assertEqual((finding["severity"], finding["control"]), ("critical", "APPSEC-007"))
+        self.assertIn("The control map sets this rule to critical; the tool rated it medium.", finding["evidence"])
+
+    def test_first_match_wins_for_each_value_separately(self) -> None:
+        control_map = {
+            "*.md5-*": {"severity": "high"},
+            "javascript.*": "APPSEC-001",
+            "*": {"control": "APPSEC-002", "severity": "low"},
+        }
+        finding = convert_one({}, self.MD5, control_map)
+        self.assertEqual((finding["severity"], finding["control"]), ("high", "APPSEC-001"))
+
+    def test_override_wins_over_every_rating_of_the_tool(self) -> None:
+        rule = {"properties": {"security-severity": "9.8"}}
+        bag = {"claudeSecurityPlugin": {"severity": "CRITICAL"}}
+        for result in ({"level": "error"}, {"properties": bag}):
+            with self.subTest(result):
+                self.assertEqual(convert_one(result, rule, {"r1": {"severity": "low"}})["severity"], "low")
+
+    def test_no_note_when_nothing_changes(self) -> None:
+        self.assertNotIn("control map", convert_one({}, self.MD5, {"*": {"severity": "medium"}})["evidence"])
+        self.assertNotIn("control map", convert_one({}, self.MD5, {"*": "APPSEC-001"})["evidence"])
+
+    def test_override_does_not_change_the_id(self) -> None:
+        plain = convert_one({}, self.MD5)
+        self.assertEqual(convert_one({}, self.MD5, {"*": {"severity": "high"}})["id"], plain["id"])
+
+
+class TitleTests(unittest.TestCase):
+    PLACEHOLDER = {"id": "js.md5", "name": "js.md5", "shortDescription": {"text": "Semgrep Finding: js.md5"}}
+
+    def test_semgrep_placeholder_is_replaced_by_the_message(self) -> None:
+        finding = convert_one({"message": {"text": "MD5 is used\n as a password hash."}}, self.PLACEHOLDER)
+        self.assertEqual(finding["title"], "MD5 is used as a password hash.")
+
+    def test_long_message_is_shortened_to_the_schema_limit(self) -> None:
+        schema = json.loads((HERE.parents[1] / "schemas" / "findings.schema.json").read_text(encoding="utf-8"))
+        limit = schema["$defs"]["finding"]["properties"]["title"]["maxLength"]
+        title = convert_one({"message": {"text": "word " * 200}}, self.PLACEHOLDER)["title"]
+        self.assertLessEqual(len(title), limit)
+        self.assertTrue(title.startswith("word word") and title.endswith("…"))
+
+    def test_placeholder_without_a_message_falls_back_to_the_rule(self) -> None:
+        self.assertEqual(convert_one({"message": {}}, self.PLACEHOLDER)["title"], "js.md5")
+
+    def test_real_short_description_stays_the_title(self) -> None:
+        self.assertEqual(convert_one({})["title"], "A rule")
+
+
+class MergeTests(unittest.TestCase):
+    def test_the_most_severe_duplicate_is_kept(self) -> None:
+        def rated(severity: str, confidence: str) -> dict:
+            bag = {"severity": severity, "confidence": confidence}
+            return convert_one({"properties": {"claudeSecurityPlugin": bag}})
+
+        low, unsure, sure = rated("LOW", "high"), rated("CRITICAL", "low"), rated("CRITICAL", "high")
+        self.assertEqual(len({low["id"], unsure["id"], sure["id"]}), 1)
+        for order in ([low, unsure, sure], [sure, unsure, low], [unsure, low, sure]):
+            self.assertEqual(s2f.merge(order), [sure])
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *args: str) -> tuple:
         out, err = io.StringIO(), io.StringIO()
@@ -114,14 +293,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--domain", "APPSEC", "--fail-on", "high", str(FIXTURE))[0], 1)
         self.assertEqual(self.run_cli("--domain", "APPSEC", "--fail-on", "critical", str(FIXTURE))[0], 0)
 
-    def test_output_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "nested" / "appsec.json"
-            code, out, _ = self.run_cli("--domain", "APPSEC", "--output", str(target), str(FIXTURE))
-            self.assertEqual(code, 0)
-            self.assertEqual(out, "")
-            self.assertEqual(json.loads(target.read_text())["schema"], "sdlc-findings/v1")
-
     def test_bad_inputs_exit_2(self) -> None:
         self.assertEqual(self.run_cli("--domain", "appsec", str(FIXTURE))[0], 2)
         self.assertEqual(self.run_cli("--domain", "APPSEC", "/nonexistent/report.sarif")[0], 2)
@@ -131,6 +302,132 @@ class CliTests(unittest.TestCase):
             code, _, err = self.run_cli("--domain", "APPSEC", "--control-map", str(bad_map), str(FIXTURE))
             self.assertEqual(code, 2)
             self.assertIn("invalid control id", err)
+
+    def test_control_map_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "map.json"
+
+            def run(entry: object) -> tuple:
+                path.write_text(json.dumps({"rules": {"generic-api-key": entry}}), encoding="utf-8")
+                options = ("--control-map", str(path), "--fail-on", "critical")
+                return self.run_cli("--domain", "APPSEC", *options, str(FIXTURE))
+
+            self.assertEqual(run("APPSEC-001")[0], 0)
+            self.assertEqual(run({"control": "APPSEC-001"})[0], 0)
+            code, out, _ = run({"severity": "critical"})
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["findings"][0]["severity"], "critical")
+            # A mistake in the map must not silently leave a severity as it was.
+            for entry, problem in (
+                ({"severity": "CRITICAL"}, "invalid severity"),
+                ({"severity": None}, "invalid severity"),
+                ({"control": "nope", "severity": "high"}, "invalid control id"),
+                ({"control": "APPSEC-001", "severty": "high"}, "must be a control id or an object"),
+                ({}, "must be a control id or an object"),
+                (7, "must be a control id or an object"),
+            ):
+                with self.subTest(entry):
+                    code, _, err = run(entry)
+                    self.assertEqual(code, 2)
+                    self.assertIn(problem, err)
+
+
+class OutputTests(unittest.TestCase):
+    """--output writes only .sdlc/findings/<name>.json inside the current folder."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.project = self.root / "project"
+        self.outside = self.root / "outside"
+        self.project.mkdir()
+        self.outside.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.project)
+        self.folder = self.project / ".sdlc" / "findings"
+
+    def write(self, output: object) -> tuple:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = s2f.main(["--domain", "APPSEC", "--output", str(output), str(FIXTURE)])
+        return code, out.getvalue(), err.getvalue()
+
+    def files(self) -> list:
+        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if not path.is_dir())
+
+    def assert_rejected(self, output: object) -> None:
+        before = self.files()
+        code, _, err = self.write(output)
+        self.assertEqual(code, 2, output)
+        self.assertIn("error:", err)
+        self.assertEqual(self.files(), before)
+
+    def test_writes_and_replaces_a_findings_file(self) -> None:
+        for output in (".sdlc/findings/appsec.json", "./.sdlc/findings/appsec.json", self.folder / "appsec.json"):
+            with self.subTest(output):
+                code, out, err = self.write(output)
+                self.assertEqual((code, out, err), (0, "", ""))
+                self.assertEqual(json.loads((self.folder / "appsec.json").read_text())["schema"], "sdlc-findings/v1")
+        self.assertEqual(self.files(), ["project/.sdlc/findings/appsec.json"])  # no temporary file is left
+
+    def test_rejects_paths_outside_the_findings_folder(self) -> None:
+        self.folder.mkdir(parents=True)
+        for output in (
+            "findings.json",
+            ".sdlc/state.json",
+            ".claude/settings.json",
+            self.outside / "findings.json",
+            self.outside / ".sdlc" / "findings" / "appsec.json",
+            "../outside/findings.json",
+            ".sdlc/findings/../../../outside/findings.json",
+            ".sdlc/findings/../profile.json",
+        ):
+            with self.subTest(output):
+                self.assert_rejected(output)
+
+    def test_rejects_names_the_gate_does_not_read(self) -> None:
+        # sdlc-gate reads .sdlc/findings/*.json: a file elsewhere would be missed without a word.
+        for output in (".sdlc/findings", ".sdlc/findings/appsec.txt", ".sdlc/findings/nested/appsec.json"):
+            with self.subTest(output):
+                self.assert_rejected(output)
+
+    def test_rejects_the_findings_file_of_sdlc_core(self) -> None:
+        # sdlc-gate never lets sdlc.json block. On macOS SDLC.json is the same file.
+        for name in ("sdlc.json", "SDLC.json"):
+            with self.subTest(name):
+                self.assert_rejected(f".sdlc/findings/{name}")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        core = self.folder / "sdlc.json"
+        core.write_text("core's own findings", encoding="utf-8")
+        for name in ("sdlc.json", "SDLC.json"):
+            with self.subTest(name, exists=True):
+                self.assert_rejected(f".sdlc/findings/{name}")
+                self.assertIn("belongs to sdlc-core", self.write(f".sdlc/findings/{name}")[2])
+                self.assertEqual(core.read_text(encoding="utf-8"), "core's own findings")
+
+    def test_rejects_a_symbolic_link_as_the_file(self) -> None:
+        self.folder.mkdir(parents=True)
+        victim = self.outside / "victim.json"
+        victim.write_text("untouched", encoding="utf-8")
+        (self.folder / "appsec.json").symlink_to(victim)
+        (self.folder / "dangling.json").symlink_to(self.outside / "new.json")
+        self.assert_rejected(".sdlc/findings/appsec.json")
+        self.assert_rejected(".sdlc/findings/dangling.json")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+    def test_rejects_a_symbolic_link_as_a_folder(self) -> None:
+        (self.outside / "findings").mkdir()
+        (self.project / ".sdlc").symlink_to(self.outside)
+        self.assert_rejected(".sdlc/findings/appsec.json")
+        (self.project / ".sdlc").unlink()
+        (self.project / ".sdlc").mkdir()
+        self.folder.symlink_to(self.outside / "findings")
+        self.assert_rejected(".sdlc/findings/appsec.json")
+
+    def test_a_folder_that_cannot_be_used_is_an_error(self) -> None:
+        (self.project / ".sdlc").write_text("a file, not a folder", encoding="utf-8")
+        self.assert_rejected(".sdlc/findings/appsec.json")
 
 
 if __name__ == "__main__":

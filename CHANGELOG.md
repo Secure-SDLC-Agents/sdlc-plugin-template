@@ -12,6 +12,9 @@ All notable changes to this plugin are documented here. The format follows [Keep
 - `engines.claude-code` in `plugin.json`: Claude Code 2.1.334 or later.
 - "Running helpers" note in the reviewer agent and the `review` skill: one helper per command, with the full path as fallback.
 - Checklist steps: compare public plugins before the spec, add `test_evals.py`, keep `engines` at the oldest tested version.
+- Converter: a control map entry can also set the severity of a rule: `{"control": "<ID>", "severity": "<severity>"}`. Existing maps keep working.
+- Converter: severity and confidence of Anthropic's `claude-security` plugin are read from its property bag.
+- `test_components.py`: checks that each agent's instructions match its tools and skills.
 
 ### Changed
 - `/example:review` is now a skill, `skills/review/SKILL.md`, instead of `commands/review.md`. Its name is the same.
@@ -20,3 +23,12 @@ All notable changes to this plugin are documented here. The format follows [Keep
   - It never overwrites an earlier report.
 - `example-checklist` is hidden from the `/` menu (`user-invocable: false`), because it is knowledge and not a command.
 - Evals are documented as local runs only, never in CI.
+- `example-findings --output` writes only `.sdlc/findings/<name>.json` in the current folder. It refuses every other path, also when `..` or a symbolic link leads there, and also the name `sdlc.json`, which belongs to `sdlc-core` and never blocks a gate. It replaces the file atomically.
+- Duplicate findings: the most severe one is kept, not the first one.
+- `example-reviewer` writes no files. It returns its findings and `/example:review` saves them.
+
+### Fixed
+- Converter: SARIF results with `kind` `pass`, `notApplicable` or `informational` are no longer findings. `open` and `review` stay findings with low confidence.
+- Converter: a `claude-security` finding that is older than the scanned change keeps its real severity instead of `low`, and its evidence says that it is older.
+- Converter: Semgrep CE findings use the result's message as title instead of "Semgrep Finding: <rule id>". This changes their ids once, because the title is part of the fingerprint.
+- `example-reviewer` loads the `example-checklist` skill through `skills`; its tools could not load it before.

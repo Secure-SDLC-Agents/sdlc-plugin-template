@@ -1,0 +1,66 @@
+{
+  "version": "2.1.0",
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "hand-made claude-security sample",
+          "rules": [
+            { "id": "CWE-89", "shortDescription": { "text": "SQL injection" } },
+            { "id": "CWE-639", "shortDescription": { "text": "Missing ownership check" } }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "CWE-89",
+          "level": "error",
+          "message": { "text": "new-critical: the search term reaches a raw query." },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/search.ts" }, "region": { "startLine": 10 } } }
+          ],
+          "properties": { "claudeSecurityPlugin": { "severity": "CRITICAL", "confidence": "high" } }
+        },
+        {
+          "ruleId": "CWE-639",
+          "level": "error",
+          "message": { "text": "new-high: any signed-in user can read any invoice." },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/invoices.ts" }, "region": { "startLine": 20 } } }
+          ],
+          "properties": { "claudeSecurityPlugin": { "severity": "HIGH", "confidence": "low" } }
+        },
+        {
+          "ruleId": "CWE-89",
+          "level": "note",
+          "message": { "text": "old-critical: the report filter reaches a raw query." },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/reports.ts" }, "region": { "startLine": 30 } } }
+          ],
+          "properties": {
+            "claudeSecurityPlugin": { "severity": "CRITICAL", "confidence": "medium", "older_than_the_change": true }
+          }
+        },
+        {
+          "ruleId": "CWE-639",
+          "level": "error",
+          "message": { "text": "unknown-values: the ratings are not ones we know." },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/orders.ts" }, "region": { "startLine": 40 } } }
+          ],
+          "properties": { "claudeSecurityPlugin": { "severity": "SEVERE", "confidence": 5 } }
+        },
+        {
+          "ruleId": "CWE-639",
+          "level": "note",
+          "message": { "text": "old-unrated: older than the change, without a known severity." },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/users.ts" }, "region": { "startLine": 50 } } }
+          ],
+          "properties": { "claudeSecurityPlugin": { "older_than_the_change": true } }
+        }
+      ]
+    }
+  ]
+}

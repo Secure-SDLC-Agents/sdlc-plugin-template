@@ -10,7 +10,7 @@ Work through this list in a new repository created from the template, then delet
 
 ## Rename
 - [ ] `.claude-plugin/plugin.json`: `name`, `displayName`, `description`, `homepage`, `repository` (point to the new repository), `keywords`.
-- [ ] `agents/example-reviewer.md` → `agents/<role>.md`; update `name`, `description`, `tools`, `model`.
+- [ ] `agents/example-reviewer.md` → `agents/<role>.md`; update `name`, `description`, `tools`, `model`, and `skills` (the checklist skill it loads, under its new name).
 - [ ] `skills/example-checklist/` → `skills/<topic>/`; update `name` and `description`.
 - [ ] `skills/review/SKILL.md`: adjust or replace. A slash command is a skill named after its verb, invoked as `/<plugin>:<name>`; keep the folder and `name` the same. Keep `disable-model-invocation: true` if it writes files or records an approval.
 - [ ] `bin/example-findings` → `bin/<plugin>-findings`; update every reference in agents and skills, including `allowed-tools` and the example in the "Running helpers" note.
@@ -20,6 +20,7 @@ Work through this list in a new repository created from the template, then delet
 
 ## Fill in
 - [ ] Replace the example controls in `skills/*/SKILL.md`, `skills/*/references/controls.md` and `docs/CONTROLS.md` with the spec's control IDs.
+- [ ] Write the control map for the domain's scanners: rule ids to control IDs, and a severity where the scanner's rating is wrong for us (README, "Findings converter").
 - [ ] Add the domain's scanner wrappers under `scripts/` with unit tests, exposed through `bin/`.
 - [ ] Every skill and subagent that names a `bin/` helper carries the "Running helpers" note (agent design standard §1).
 - [ ] Replace `evals/example-review/` with the five required cases (agent design standard §9).

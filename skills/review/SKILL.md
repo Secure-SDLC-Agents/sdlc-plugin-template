@@ -15,8 +15,8 @@ Review the example domain for: $ARGUMENTS
 ## Steps
 
 1. Check that `.sdlc/profile.yaml` exists. If not, stop and tell the user to run `/sdlc:init` first.
-2. Delegate the review to the `example-reviewer` agent with the scope above. It converts scanner output with `example-findings`. Exit code 2 from that helper is a usage or input error: list it as a gap in the report.
-3. Save its findings to `.sdlc/findings/example.json` (this folder is git-ignored).
+2. Delegate the review to the `example-reviewer` agent with the scope above. It converts scanner output with `example-findings`, writes no files and returns one findings document. Exit code 2 from that helper is a usage or input error: list it as a gap in the report.
+3. Save that document unchanged to `.sdlc/findings/example.json` (this folder is git-ignored).
 4. Write a short report to `docs/sdlc/reports/example/<YYYY-MM-DD>-review.md`. If that file already exists, add `-2`, `-3` and so on; never overwrite a report. If the profile says `repository.visibility: public`, the report contains only counts per severity and control status.
 5. Show the user the summary table and the next recommended step. Do not fix anything unless the user asks.
 

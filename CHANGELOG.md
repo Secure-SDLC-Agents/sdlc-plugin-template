@@ -14,6 +14,7 @@ All notable changes to this plugin are documented here. The format follows [Keep
 - Checklist steps: compare public plugins before the spec, add `test_evals.py`, keep `engines` at the oldest tested version.
 - Converter: a control map entry can also set the severity of a rule: `{"control": "<ID>", "severity": "<severity>"}`. Existing maps keep working.
 - Converter: severity and confidence of Anthropic's `claude-security` plugin are read from its property bag.
+- Converter: the confidence of zizmor's findings is read from its results. Before, all of them were `medium`.
 - `test_components.py`: checks that each agent's instructions match its tools and skills.
 
 ### Changed

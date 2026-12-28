@@ -206,6 +206,32 @@ class ClaudeSecurityTests(unittest.TestCase):
         self.assertEqual(len(finding["evidence"]), 1000)
 
 
+class ConfidenceTests(unittest.TestCase):
+    @staticmethod
+    def zizmor(value: object, **result: object) -> dict:
+        return {"level": "warning", "properties": {"zizmor/confidence": value}, **result}
+
+    def test_zizmor_confidence_is_read_from_the_result(self) -> None:
+        for value, expected in (("High", "high"), ("Medium", "medium"), ("Low", "low")):
+            with self.subTest(value):
+                finding = convert_one(self.zizmor(value))
+                self.assertEqual((finding["severity"], finding["confidence"]), ("medium", expected))
+
+    def test_zizmor_confidence_wins_over_the_precision_of_the_rule(self) -> None:
+        rule = {"properties": {"precision": "very-high"}}
+        self.assertEqual(convert_one(self.zizmor("Low"), rule)["confidence"], "low")
+
+    def test_unknown_zizmor_confidence_falls_back_to_the_rule(self) -> None:
+        rule = {"properties": {"precision": "high"}}
+        for value in (None, "Certain", 3, ["High"], {}):
+            with self.subTest(value):
+                self.assertEqual(convert_one(self.zizmor(value))["confidence"], "medium")
+                self.assertEqual(convert_one(self.zizmor(value), rule)["confidence"], "high")
+
+    def test_an_undecided_result_stays_low(self) -> None:
+        self.assertEqual(convert_one(self.zizmor("High", kind="review", level="note"))["confidence"], "low")
+
+
 class SeverityOverrideTests(unittest.TestCase):
     MD5 = {"id": "javascript.audit.md5-password", "defaultConfiguration": {"level": "warning"}}
 

@@ -17,6 +17,9 @@ Which results become findings (SARIF `kind`, default `fail`):
   * `open` and `review` say that the tool could not decide. They stay findings, because "not
     decided" is not "passed": status open, confidence low, and the evidence says so.
   * A kind we do not know is treated as `fail`.
+  * A suppressed result (`suppressions`, for example from a `nosemgrep` comment) stays a finding, and
+    its evidence says so. Only .sdlc/exceptions.yaml accepts a risk: it has an owner and an end date.
+  * A result that is gone since the baseline (`baselineState: absent`) is skipped.
 
 Severity, first match wins:
   1. the control map;
@@ -31,7 +34,9 @@ Confidence, first match wins:
   1. `low` when the tool could not decide;
   2. `properties.claudeSecurityPlugin.confidence`;
   3. `properties["zizmor/confidence"]` (zizmor);
-  4. the rule's `precision`, then `medium`.
+  4. the rule's tag `LOW CONFIDENCE`, `MEDIUM CONFIDENCE` or `HIGH CONFIDENCE` (Semgrep, which gives
+     every rule the precision `very-high`);
+  5. the rule's `precision`, then `medium`.
 
 The control map is a JSON object {"rules": {"<rule-id glob>": <entry>}}. An entry is a control
 id, or an object with `control`, `severity` or both. The first matching glob that sets a value
@@ -71,6 +76,7 @@ CORE_FINDINGS_NAME = "sdlc.json"  # written by sdlc-core; sdlc-gate never lets i
 SEMGREP_PLACEHOLDER = "Semgrep Finding: "  # Semgrep CE's shortDescription: this and the rule id
 LEVEL_TO_SEVERITY = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 PRECISION_TO_CONFIDENCE = {"very-high": "high", "high": "high", "medium": "medium", "low": "low"}
+CONFIDENCE_TAG_RE = re.compile(r"^(HIGH|MEDIUM|LOW) CONFIDENCE$")
 CONTROL_RE = re.compile(r"^(CORE|ARCH|APPSEC|TEST|CICD|IAC|CLOUD|NET|HARD|QA|REL|SRE|AI|GRC)-[0-9]{3}$")
 DOMAIN_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
 CWE_RE = re.compile(r"\bCWE-\d+\b", re.IGNORECASE)
@@ -173,8 +179,12 @@ def _confidence(result: Dict[str, Any], rule: Dict[str, Any], undecided: bool) -
         rated = _rating(value, CONFIDENCE_ORDER)
         if rated:
             return rated
-    precision = str((rule.get("properties") or {}).get("precision", "")).lower()
-    return PRECISION_TO_CONFIDENCE.get(precision, "medium")
+    props = rule.get("properties") or {}
+    for tag in props.get("tags") or []:
+        match = CONFIDENCE_TAG_RE.match(str(tag))
+        if match:
+            return match.group(1).lower()
+    return PRECISION_TO_CONFIDENCE.get(str(props.get("precision", "")).lower(), "medium")
 
 
 def _title(rule: Dict[str, Any], rule_id: str, message: str) -> str:
@@ -262,7 +272,7 @@ def convert(
         tool_version = driver.get("semanticVersion") or driver.get("version")
         rules = _rules_by_id(run)
         for result in run.get("results") or []:
-            if (result.get("suppressions") or []) or result.get("baselineState") == "absent":
+            if result.get("baselineState") == "absent":
                 continue
             kind = result.get("kind")
             if kind in NO_PROBLEM_KINDS:
@@ -282,6 +292,8 @@ def convert(
                 evidence.append("Older than the scanned change.")
             if undecided:
                 evidence.append(f"The tool did not decide whether this is a problem (kind: {kind}); check it by hand.")
+            if result.get("suppressions"):
+                evidence.append("Suppressed in the code or the tool, which does not accept the risk.")
             if severity != tool_severity:
                 evidence.append(f"The control map sets this rule to {severity}; the tool rated it {tool_severity}.")
             evidence.append(message or title)

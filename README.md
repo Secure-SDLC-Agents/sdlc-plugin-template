@@ -70,6 +70,8 @@ example-findings --domain APPSEC --producer example --control-map map.json \
 | `pass`, `notApplicable`, `informational` | Skipped: the tool says there is no problem |
 | `open`, `review` | A finding with `confidence: low`. The tool could not decide, and "not decided" is not "passed", so a person checks it. The evidence says so |
 
+A suppressed result, for example one with a `nosemgrep` comment, stays a finding, and its evidence says that it was suppressed. Only `.sdlc/exceptions.yaml` accepts a risk, because an exception has an owner and an end date.
+
 An `open` or `review` finding can still block a gate, like any other finding of its severity. Fix it, or accept the risk with an owner and an end date.
 
 **Severity.** The first of these that has a value wins:
@@ -86,8 +88,9 @@ A `claude-security` finding that is older than the scanned change keeps its real
 1. `low` for `open` and `review` results;
 2. `properties.claudeSecurityPlugin.confidence`;
 3. `properties["zizmor/confidence"]`, from zizmor;
-4. the rule's `precision`, a CodeQL convention;
-5. `medium`.
+4. the rule's tag `LOW CONFIDENCE`, `MEDIUM CONFIDENCE` or `HIGH CONFIDENCE`, from Semgrep, which gives every rule the precision `very-high`;
+5. the rule's `precision`, a CodeQL convention;
+6. `medium`.
 
 At assurance level `high` a medium finding blocks a gate only when its confidence is `high`, so this value matters.
 

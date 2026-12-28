@@ -62,8 +62,9 @@ class ConvertTests(unittest.TestCase):
         )
         self.by_rule = {f["source"]["rule_id"]: f for f in self.findings}
 
-    def test_duplicates_and_suppressed_results_are_dropped(self) -> None:
-        self.assertEqual(len(self.findings), 3)
+    def test_duplicates_are_dropped_and_suppressed_results_are_kept(self) -> None:
+        self.assertEqual(len(self.findings), 4)
+        self.assertEqual(sum("Suppressed TODO" in finding["evidence"] for finding in self.findings), 1)
 
     def test_security_severity_score_wins_over_level(self) -> None:
         self.assertEqual(self.by_rule["javascript.express.security.audit.express-sqli"]["severity"], "high")
@@ -155,6 +156,23 @@ class KindTests(unittest.TestCase):
         self.assertEqual(convert_one({"level": "none"})["severity"], "info")
 
 
+class SuppressionTests(unittest.TestCase):
+    def test_a_suppressed_result_stays_an_open_finding(self) -> None:
+        for suppression in ({"kind": "inSource"}, {"kind": "external", "status": "accepted"}):
+            with self.subTest(suppression):
+                finding = convert_one({"level": "error", "suppressions": [suppression]})
+                self.assertEqual((finding["severity"], finding["status"]), ("high", "open"))
+                self.assertIn("Suppressed in the code or the tool", finding["evidence"])
+
+    def test_no_note_without_a_suppression(self) -> None:
+        for result in ({}, {"suppressions": []}, {"suppressions": None}):
+            with self.subTest(result):
+                self.assertNotIn("Suppressed", convert_one(result)["evidence"])
+
+    def test_a_result_that_is_gone_since_the_baseline_is_skipped(self) -> None:
+        self.assertEqual(s2f.convert(sarif({"baselineState": "absent"}), "APPSEC"), [])
+
+
 class ClaudeSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
         document = json.loads(CLAUDE_SECURITY.read_text(encoding="utf-8"))
@@ -227,6 +245,18 @@ class ConfidenceTests(unittest.TestCase):
             with self.subTest(value):
                 self.assertEqual(convert_one(self.zizmor(value))["confidence"], "medium")
                 self.assertEqual(convert_one(self.zizmor(value), rule)["confidence"], "high")
+
+    def test_semgrep_confidence_comes_from_the_tag(self) -> None:
+        for tag, expected in (("LOW CONFIDENCE", "low"), ("MEDIUM CONFIDENCE", "medium"), ("HIGH CONFIDENCE", "high")):
+            with self.subTest(tag):
+                rule = {"properties": {"precision": "very-high", "tags": ["CWE-78: OS Command Injection", tag, "security"]}}
+                self.assertEqual(convert_one({"level": "error"}, rule)["confidence"], expected)
+
+    def test_other_tags_leave_the_precision(self) -> None:
+        for tags in (None, [], ["security"], ["NO CONFIDENCE"], ["LOW CONFIDENCE RULES"], [7]):
+            with self.subTest(tags):
+                rule = {"properties": {"precision": "very-high", "tags": tags}}
+                self.assertEqual(convert_one({"level": "error"}, rule)["confidence"], "high")
 
     def test_an_undecided_result_stays_low(self) -> None:
         self.assertEqual(convert_one(self.zizmor("High", kind="review", level="note"))["confidence"], "low")
@@ -313,7 +343,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(doc["schema"], "sdlc-findings/v1")
         self.assertEqual(doc["producer"]["name"], "appsec")
         self.assertRegex(doc["generated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-        self.assertEqual(len(doc["findings"]), 3)
+        self.assertEqual(len(doc["findings"]), 4)
 
     def test_fail_on_threshold(self) -> None:
         self.assertEqual(self.run_cli("--domain", "APPSEC", "--fail-on", "high", str(FIXTURE))[0], 1)
